@@ -290,7 +290,8 @@ function detectLanguage(text: string): SupportedLang {
     "tidak", "barang", "pakaian", "kain", "kitar semula", "tong", "kasut",
     "bantal", "tilam", "akaun", "emel", "daftar", "jual", "beli", "derma",
     "tukar", "kira", "saya", "di mana", "buang", "tuala", "telefon", "lama",
-    "membuka", "peta", "impak", "sijil", "langsir", "selimut", "cadar", "payung"
+    "membuka", "peta", "impak", "sijil", "langsir", "selimut", "cadar", "payung",
+    "menyenaraikan", "senarai", "menyiarkan", "siar", "menderma"
   ];
   if (malayMarkers.some((m) => matchesKeyword(lower, m))) return "ms";
   return "en";
@@ -598,7 +599,7 @@ function retrieveIntent(queryText: string) {
     !explicitRecycleContext;
 
   // Priority 3b: Selling/donating/exchanging items on UMLoop prioritized over Kloth (BUG-38 & BUG-67)
-  // Removed bare "list" and "post" to avoid coding false positives like "sort a Python list" or "HTTP POST".
+  // BUG-67: Treat "list" / "post" as marketplace words only when the same sentence also mentions UMLoop, selling, donating, or item(s).
   const umloopSellExchangeKeywords = [
     "sell", "selling", "resell", "exchange", "trade",
     "put up for sale", "for sale on umloop",
@@ -610,9 +611,22 @@ function retrieveIntent(queryText: string) {
     "derma",
     "捐", "捐赠"
   ];
+  const listPostContextKeywords = ["umloop", "selling", "donating", "item", "items"];
+  const hasContextualListOrPostIntent = qLower
+    .split(/[!?;。！？；\n]+|\.(?=\s|$)/)
+    .some((sentence) => {
+      const hasContext = listPostContextKeywords.some((kw) =>
+        matchesKeyword(sentence, kw)
+      );
+      if (!hasContext) return false;
+      const hasVerbPost = matchesKeyword(sentence, "post");
+      const hasVerbList =
+        matchesKeyword(sentence, "list") &&
+        !/\b(?:a|the)\s+list\s+of\b|\blist\s+the\s+items\b/i.test(sentence);
+      return hasVerbPost || hasVerbList;
+    });
+
   const umloopListPhraseRegexes = [
-    /\b(?:list|post)\b.{0,30}\bon\s+umloop\b/i,
-    /\b(?:list|post)\s+(?:(?:an?|my|old|used|wearable|spare|extra|secondhand|second-hand)\s+)?(?:(?!of\b|in\b|to\b|with\b|from\b|into\b|for\b|on\b)[\w-]+\s+){0,2}(?:items?|listings?|clothes?|clothing|garments?|apparel|shirts?|t-shirts?|pants|jeans|dress(?:es)?|jackets?|sweaters?|hoodies?|shoes?|sneakers?|bags?|backpacks?|books?|textbooks?|tech|dorm|textiles?|stuff|things?)\b/i,
     /\blisting\s+(?:my|old|used|wearable|clothes?|clothing|an?\s+item|items?|on\s+umloop)\b/i,
     /senaraikan\s+(?:barang|barangan|pakaian|baju|kasut|di\s+umloop)/i,
     /发布(?:物品|商品|旧衣|衣服|书|教材|鞋子|二手)/,
@@ -629,7 +643,9 @@ function retrieveIntent(queryText: string) {
   const hasDonateIntent = umloopDonateKeywords.some((kw) =>
     matchesKeyword(qLower, kw)
   );
-  const hasListPhraseIntent = umloopListPhraseRegexes.some((rx) => rx.test(qLower));
+  const hasListPhraseIntent =
+    hasContextualListOrPostIntent ||
+    umloopListPhraseRegexes.some((rx) => rx.test(qLower));
   const mentionsUmloop = matchesKeyword(qLower, "umloop");
   const hasInsteadOfRecycle = insteadOfRecycleKeywords.some((kw) =>
     matchesKeyword(qLower, kw)
@@ -716,7 +732,7 @@ function retrieveIntent(queryText: string) {
   ];
   const isToyException = toyExceptionKeywords.some((kw) => matchesKeyword(qLower, kw));
 
-// Guard: strip device bags/pouches/sleeves before checking electronic device keywords
+  // Guard: strip device bags/pouches/sleeves before checking electronic device keywords
   // so "laptop bag" / "phone bag" / "phone pouch" aren't rejected, while mixed queries
   // like "laptop and laptop bag" or "phone case" still trigger rejection.
   const qWithoutDeviceBags = qLower.replace(
