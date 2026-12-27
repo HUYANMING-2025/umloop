@@ -4,13 +4,13 @@
 import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { NextRequest, NextResponse } from "next/server";
-import { FieldValue, FieldPath } from "firebase-admin/firestore";
+import { FieldValue, FieldPath, type Transaction } from "firebase-admin/firestore";
 import { adminAuth, adminDb } from "../../../backend/firebaseAdmin";
 
 export const runtime = "nodejs";
 
 export interface Profile {
-  uid?: string;
+  uid: string;
   name: string;
   email: string;
   faculty: string;
@@ -24,6 +24,7 @@ interface StoredListing {
   id: string;
   title: string;
   price: number;
+  quantity?: number;
   type: "sell" | "donate" | "exchange";
   category: "Books" | "Tech" | "Fashion" | "Dorm" | "Textile";
   reuse_category: "Exchange" | "Donation" | "Affordable Resale" | "Recyclable";
@@ -47,6 +48,7 @@ interface StoredListing {
 
 export interface PickupRequest {
   id: string;
+  quantity?: number;
   listingId?: string;
   listing_id?: string;
   listing_title?: string;
@@ -730,6 +732,39 @@ function setSessionCookie(req: NextRequest, res: NextResponse, token: string) {
   });
 }
 
+// BUG-86: One opaque marketplace ID per profile, shared by both sign-in methods.
+function savedUid(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() && !value.includes("@")
+    ? value.trim()
+    : undefined;
+}
+
+async function initialProfileUid(email: string): Promise<string> {
+  // Preserve the Firebase UID used by earlier versions when one exists.
+  try {
+    const account = await adminAuth.getUserByEmail(email);
+    return savedUid(account.uid) ?? crypto.randomUUID();
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code !== "auth/user-not-found" && code !== "auth/configuration-not-found") throw error;
+    return crypto.randomUUID();
+  }
+}
+
+// Call after other transaction reads. Only upgrade existing profiles for legacy trades.
+async function ensureProfileUid(tx: Transaction, email: string, verifiedUid?: string) {
+  const key = email.trim().toLowerCase();
+  if (!isValidUmEmail(key)) return undefined;
+  const ref = adminDb.collection("profiles").doc(key);
+  const snap = await tx.get(ref);
+  const existing = savedUid(snap.get("uid"));
+  if (existing) return existing;
+  if (!snap.exists && !verifiedUid) return undefined;
+  const uid = verifiedUid ?? (await initialProfileUid(key));
+  tx.set(ref, { uid }, { merge: true });
+  return uid;
+}
+
 // Resolve authenticated caller from either Firebase ID Token (Bearer) or signed HTTP-only session cookie
 async function getAuthenticatedProfile(req: NextRequest): Promise<Profile | null> {
   const authHeader = req.headers.get("authorization");
@@ -742,8 +777,12 @@ async function getAuthenticatedProfile(req: NextRequest): Promise<Profile | null
 
       const snap = await adminDb.collection("profiles").doc(email).get();
       const data = snap.exists ? snap.data() || {} : {};
+      const uid =
+        savedUid(data.uid) ??
+        (await adminDb.runTransaction((tx) => ensureProfileUid(tx, email, savedUid(decoded.uid))));
+      if (!uid) return null;
       return {
-        uid: decoded.uid,
+        uid,
         name: String(data.name || decoded.name || email.split("@")[0]),
         email,
         faculty: String(data.faculty || "Faculty of Computer Science & IT"),
@@ -772,16 +811,11 @@ async function getAuthenticatedProfile(req: NextRequest): Promise<Profile | null
     return null;
   }
 
-  let resolvedUid: string | undefined =
-    typeof data.uid === "string" && data.uid ? data.uid : undefined;
-  if (!resolvedUid) {
-    try {
-      const userRecord = await adminAuth.getUserByEmail(verifiedToken.email);
-      resolvedUid = userRecord.uid;
-    } catch {
-      resolvedUid = undefined;
-    }
-  }
+  // Cookies issued before BUG-86 may still be valid for up to seven days.
+  const resolvedUid =
+    savedUid(data.uid) ??
+    (await adminDb.runTransaction((tx) => ensureProfileUid(tx, verifiedToken.email)));
+  if (!resolvedUid) return null;
 
   return {
     uid: resolvedUid,
@@ -1346,7 +1380,7 @@ async function handleRequest(
         const nextSessionVersion = Number(existing.sessionVersion || 0) + 1;
 
         const profile: Profile = {
-          ...(typeof existing.uid === "string" && existing.uid ? { uid: existing.uid } : {}),
+          uid: savedUid(existing.uid) ?? (await initialProfileUid(email)),
           name: nameRes.value || String(existing.name || email.split("@")[0]),
           email,
           faculty:
@@ -1828,7 +1862,7 @@ async function handleRequest(
         is_paused: false,
         is_boosted: false,
         boosted_until: null,
-        owner_uid: session.uid || null,
+        owner_uid: session.uid,
         owner_email: session.email,
         condition: conditionRes.value || "Good",
         image: imagesArr[0],
@@ -2133,7 +2167,7 @@ async function handleRequest(
             tx.update(rDoc.ref, {
               request_status: "Cancelled",
               cancelled_at: nowIso,
-              cancelled_by_uid: session.uid || null,
+              cancelled_by_uid: session.uid,
               cancelled_by_role: "owner",
               is_test:
                 Boolean(rData.is_test) ||
@@ -2211,7 +2245,7 @@ async function handleRequest(
           tx.update(rDoc.ref, {
             request_status: "Cancelled",
             cancelled_at: nowIso,
-            cancelled_by_uid: session.uid || null,
+            cancelled_by_uid: session.uid,
             cancelled_by_role: "owner",
             is_test:
               Boolean(rData.is_test) ||
@@ -2371,6 +2405,10 @@ async function handleRequest(
           : null;
         // Read thread BEFORE any tx.set / tx.update call
         const threadSnap = threadRef ? await tx.get(threadRef) : null;
+        const ownerUid = savedUid(listing.owner_uid) ?? (await ensureProfileUid(tx, ownerEmail));
+        if (ownerUid && ownerUid !== listing.owner_uid) {
+          tx.update(listingRef, { owner_uid: ownerUid });
+        }
 
         const nowIso = new Date().toISOString();
         const reqRecord: PickupRequest = {
@@ -2378,11 +2416,11 @@ async function handleRequest(
           listingId,
           listing_id: listingId,
           listing_title: String(listing.title || "Campus Item"),
-          owner_uid: listing.owner_uid || null,
+          owner_uid: ownerUid ?? null,
           owner_email: ownerEmail,
           owner_name: String(listing.seller || "Verified UM student"),
           person: session.name || "Verified UM student",
-          requester_uid: session.uid || null,
+          requester_uid: session.uid,
           requester_email: callerEmail,
           message: requestMsg,
           date: pickupAt ? formatMalaysiaDateTime(pickupAt) : "Time to be discussed",
@@ -2490,19 +2528,21 @@ async function handleRequest(
           reqData.request_status = "Accepted";
           reqData.is_test = effectiveIsTest;
           reqData.accepted_at = nowIso;
-          reqData.accepted_by_uid = session.uid || null;
+          reqData.accepted_by_uid = session.uid;
           reqData.accepted_by_role = "owner";
           listingData.status = "Reserved";
           listingData.is_test = Boolean(listingData.is_test) || effectiveIsTest;
           tx.update(reqRef, {
             request_status: "Accepted",
+            owner_uid: session.uid,
             is_test: effectiveIsTest,
             accepted_at: nowIso,
-            accepted_by_uid: session.uid || null,
+            accepted_by_uid: session.uid,
             accepted_by_role: "owner",
           });
           tx.update(listingRef, {
             status: "Reserved",
+            owner_uid: session.uid,
             is_test: listingData.is_test,
           });
 
@@ -2544,13 +2584,13 @@ async function handleRequest(
           reqData.request_status = "Rejected";
           reqData.is_test = effectiveIsTest;
           reqData.rejected_at = nowIso;
-          reqData.rejected_by_uid = session.uid || null;
+          reqData.rejected_by_uid = session.uid;
           reqData.rejected_by_role = "owner";
           tx.update(reqRef, {
             request_status: "Rejected",
             is_test: effectiveIsTest,
             rejected_at: nowIso,
-            rejected_by_uid: session.uid || null,
+            rejected_by_uid: session.uid,
             rejected_by_role: "owner",
           });
           if (reqData.requester_email) {
@@ -2611,13 +2651,13 @@ async function handleRequest(
           reqData.request_status = "Cancelled";
           reqData.is_test = effectiveIsTest;
           reqData.cancelled_at = nowIso;
-          reqData.cancelled_by_uid = session.uid || null;
+          reqData.cancelled_by_uid = session.uid;
           reqData.cancelled_by_role = actorRole;
           tx.update(reqRef, {
             request_status: "Cancelled",
             is_test: effectiveIsTest,
             cancelled_at: nowIso,
-            cancelled_by_uid: session.uid || null,
+            cancelled_by_uid: session.uid,
             cancelled_by_role: actorRole,
           });
 
@@ -2698,7 +2738,8 @@ async function handleRequest(
             throw new Error("FORBIDDEN");
           }
 
-const nowIso = new Date().toISOString();
+          if (isOwner && isBuyer) throw new Error("CONFLICT_HANDOVER");
+          const nowIso = new Date().toISOString();
           const actorRole: "owner" | "requester" = isOwner ? "owner" : "requester";
           const finalIsTest = Boolean(
             reqData.is_test ||
@@ -2716,12 +2757,12 @@ const nowIso = new Date().toISOString();
           if (isOwner && !reqData.confirmed_by_owner) {
             reqData.confirmed_by_owner = true;
             reqData.owner_confirmed_at = nowIso;
-            reqData.owner_confirmed_by_uid = session.uid || null;
+            reqData.owner_confirmed_by_uid = session.uid;
           }
           if (isBuyer && !reqData.confirmed_by_requester) {
             reqData.confirmed_by_requester = true;
             reqData.requester_confirmed_at = nowIso;
-            reqData.requester_confirmed_by_uid = session.uid || null;
+            reqData.requester_confirmed_by_uid = session.uid;
           }
 
           // BUG-66: Both legacy confirm-receipt and confirm-handover require two-sided confirmation
@@ -2730,9 +2771,30 @@ const nowIso = new Date().toISOString();
           );
 
           if (shouldComplete) {
+            // The other party may have confirmed before profiles had stable IDs.
+            const ownerUid = isOwner
+              ? session.uid
+              : savedUid(listingData.owner_uid) ??
+                savedUid(reqData.owner_uid) ??
+                savedUid(reqData.owner_confirmed_by_uid) ??
+                (await ensureProfileUid(tx, listingData.owner_email || reqData.owner_email || ""));
+            const requesterUid = isBuyer
+              ? session.uid
+              : savedUid(reqData.requester_uid) ??
+                savedUid(reqData.requester_confirmed_by_uid) ??
+                (await ensureProfileUid(tx, reqData.requester_email || ""));
+            if (!ownerUid || !requesterUid || ownerUid === requesterUid) {
+              throw new Error("CONFLICT_HANDOVER");
+            }
+            const listedAt = toIsoOrNull(listingData.created_at) ?? toIsoOrNull(lSnap.createTime);
+            const quantity = reqData.quantity ?? listingData.quantity ?? 1;
+            const price = parseMoney(listingData.price, "Price");
+            if (!listedAt || !price.ok || !Number.isSafeInteger(quantity) || quantity < 1) {
+              throw new Error("CONFLICT_HANDOVER");
+            }
             reqData.request_status = "Completed";
             reqData.completed_at = nowIso;
-            reqData.completed_by_uid = session.uid || null;
+            reqData.completed_by_uid = session.uid;
             reqData.completed_by_role = actorRole;
             listingData.status = "Completed";
 
@@ -2745,29 +2807,40 @@ const nowIso = new Date().toISOString();
               : "Exchange";
 
             tx.update(reqRef, {
+              owner_uid: ownerUid,
+              requester_uid: requesterUid,
+              ...(reqData.accepted_by_role === "owner" && !savedUid(reqData.accepted_by_uid)
+                ? { accepted_by_uid: ownerUid }
+                : {}),
               is_test: finalIsTest,
               confirmed_by_owner: Boolean(reqData.confirmed_by_owner),
               confirmed_by_requester: Boolean(reqData.confirmed_by_requester),
               owner_confirmed_at: reqData.owner_confirmed_at ?? null,
-              owner_confirmed_by_uid: reqData.owner_confirmed_by_uid ?? null,
+              owner_confirmed_by_uid: ownerUid,
               requester_confirmed_at: reqData.requester_confirmed_at ?? null,
-              requester_confirmed_by_uid: reqData.requester_confirmed_by_uid ?? null,
+              requester_confirmed_by_uid: requesterUid,
               request_status: "Completed",
-              completed_by_uid: session.uid || null,
+              completed_by_uid: session.uid,
               completed_by_role: actorRole,
               completed_at: nowIso,
             });
 
             tx.update(listingRef, {
               status: "Completed",
+              owner_uid: ownerUid,
               is_test: Boolean(listingData.is_test) || finalIsTest,
               completed_at: nowIso,
             });
 
             // D1: Write anonymized handover sustainability record atomically (no names/emails)
-            tx.set(adminDb.collection("handovers").doc(reqId), {
+            tx.create(adminDb.collection("handovers").doc(reqId), {
               request_id: reqId,
               listing_id: targetListingId,
+              owner_uid: ownerUid,
+              requester_uid: requesterUid,
+              price: price.value,
+              quantity,
+              listed_at: listedAt,
               reuse_category: categoryKey,
               category: isAllowedCategory(listingData.category)
                 ? listingData.category
@@ -2780,7 +2853,7 @@ const nowIso = new Date().toISOString();
               owner_confirmed_at: toIsoOrNull(reqData.owner_confirmed_at),
               requester_confirmed_at: toIsoOrNull(reqData.requester_confirmed_at),
               completed_at: nowIso,
-              completed_by_uid: session.uid || null,
+              completed_by_uid: session.uid,
               completed_by_role: actorRole,
             });
 
@@ -2830,6 +2903,7 @@ const nowIso = new Date().toISOString();
             }
           } else {
             tx.update(reqRef, {
+              ...(isOwner ? { owner_uid: session.uid } : { requester_uid: session.uid }),
               is_test: finalIsTest,
               confirmed_by_owner: Boolean(reqData.confirmed_by_owner),
               confirmed_by_requester: Boolean(reqData.confirmed_by_requester),
@@ -3570,7 +3644,12 @@ const nowIso = new Date().toISOString();
     if (code === "DUPLICATE_REQUEST") {
       return errorResponse(req, "You already have an active request for this listing.", 409);
     }
-    if (code === "ALREADY_COMPLETED") {
+    // Firestore ALREADY_EXISTS from create() protects a handover even if the request is stale.
+    const existingHandover =
+      segments[0] === "requests" &&
+      (segments[2] === "confirm-handover" || segments[2] === "confirm-receipt") &&
+      (err as { code?: number } | null)?.code === 6;
+    if (code === "ALREADY_COMPLETED" || existingHandover) {
       return errorResponse(req, "This request has already been completed.", 409);
     }
     if (code === "ALREADY_BOOSTED") {
